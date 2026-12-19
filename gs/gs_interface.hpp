@@ -192,6 +192,9 @@ struct VSyncInfo
 	// For best results, force_progressive must also be used.
 	bool high_resolution_scanout;
 
+	// [legendia] With 16x ordered super-sampling, scan out at 4x instead of 2x (one sample per output pixel).
+	bool high_resolution_scanout_x4;
+
 	// If using interlaced, defer any attempt to deinterlace and just return the raw output as-is with phase information.
 	// User is responsible for deinterlacing in whatever way is appropriate.
 	bool skip_deinterlace;
@@ -204,6 +207,11 @@ struct GSOptions
 	bool dynamic_super_sampling = false; // If super sampling rate can be toggled in-flight.
 	bool ordered_super_sampling = true; // Prefers ordered grid. Aids debugging.
 	bool super_sampled_textures = false;
+	// [legendia] The caller advances the device's frame contexts (Device::next_frame_context) instead of every flush.
+	// Needed when several GSInterfaces share one device: next_frame_context waits until no command buffer of the
+	// device is open, and another instance keeps its command buffer open between flushes, so each would wait for the
+	// other. The caller flushes all of them and then advances once (e.g. at each vsync).
+	bool manual_frame_contexts = false;
 };
 
 // Pragmatic hacks which may or may not be useful.
@@ -234,6 +242,10 @@ struct Hacks
 	// Can squeeze out more performance on lower powered devices in some cases
 	// where games abuse the GS's fill rate for e.g. ridiculously expensive fogging effects.
 	bool allow_blend_demote = false;
+
+	// [legendia] Keep force_progressive although the game draws tall SCANMSK primitives. Tales of Legendia draws its
+	// TV field copy with SCANMSK; with its no-interlace patch that copy is never scanned out.
+	bool ignore_complex_scanmsk = false;
 };
 
 class SignalInterface
@@ -557,6 +569,19 @@ private:
 		uint32_t current_copy_cache_hazard_counter = 0;
 
 		uint32_t has_complex_scanmsk_timeout = 0;
+
+		// [legendia] The GS texture buffer (one page). A page sampled after the last TEXFLUSH stays in the buffer as
+		// it was loaded, even when the frame buffer then draws over it in VRAM, until a TEXFLUSH, a palette load or a
+		// read of another page replaces it. render_pass_seq ties it to the render pass whose texture uploads read the
+		// same VRAM as the load did.
+		struct
+		{
+			uint32_t page = UINT32_MAX;
+			uint64_t texflush_seq = 0;
+			uint64_t render_pass_seq = 0;
+		} texbuf;
+		uint64_t texflush_seq = 0;
+		uint64_t render_pass_seq = 0;
 	} state_tracker;
 
 	void update_internal_register(uint64_t &reg, uint64_t value, StateDirtyFlags flags);
@@ -565,6 +590,9 @@ private:
 	void texture_page_rects_read_safe_region();
 	void texture_page_rects_read_region(const ivec4 &uv_bb);
 	void texture_page_rects_read_full();
+	// [legendia] GS texture buffer model, see StateTracker::texbuf.
+	bool texture_buffer_holds_texture() const;
+	void texture_buffer_note_read();
 	bool get_and_clear_dirty_flag(StateDirtyFlags flags);
 
 	void check_frame_buffer_state();

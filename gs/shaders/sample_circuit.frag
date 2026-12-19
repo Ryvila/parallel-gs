@@ -99,7 +99,10 @@ void main()
 {
     uvec2 super_sampled_coord = uvec2(gl_FragCoord.xy);
     uvec2 single_sampled_coord;
-    if (SUPER_SAMPLES >= 4)
+    // [legendia] SUPER_SAMPLES == 32 is 16 ordered samples scanned out at 4x: one sample per output pixel.
+    if (SUPER_SAMPLES == 32)
+        single_sampled_coord = super_sampled_coord >> 2;
+    else if (SUPER_SAMPLES >= 4)
         single_sampled_coord = super_sampled_coord >> 1;
     else
         single_sampled_coord = super_sampled_coord;
@@ -120,6 +123,18 @@ void main()
     {
         // SUPER_SAMPLES == 2 forces 1 path.
         FragColor = sample_vram(addr, 0);
+    }
+    else if (SUPER_SAMPLES == 32)
+    {
+        if (super_sample_is_valid(addr))
+        {
+            // The ubershader's 4x4 ordered pattern: sample s sits at x = s.bit1 + 2 * s.bit3, y = s.bit0 + 2 * s.bit2.
+            uvec2 sub = super_sampled_coord & 3u;
+            uint s = (sub.y & 1u) | ((sub.x & 1u) << 1u) | ((sub.y >> 1u) << 2u) | ((sub.x >> 1u) << 3u);
+            FragColor = sample_vram(addr, BASE_SSAA_LAYER + s);
+        }
+        else
+            FragColor = sample_vram(addr, 0);
     }
     else if (SUPER_SAMPLES >= 4)
     {

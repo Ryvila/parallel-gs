@@ -545,6 +545,7 @@ private:
 	void drain_compilation_tasks_nonblock();
 	void kick_compilation_tasks();
 	std::atomic_bool compilation_tasks_active;
+	bool manual_frame_contexts = false; // [legendia] GSOptions::manual_frame_contexts
 	std::vector<std::future<void>> compilation_tasks;
 
 	uint64_t query_timeline(const Vulkan::SemaphoreHolder &sem) const;

@@ -133,6 +133,7 @@ static bool write_mask_is_16bit_channel_slice(uint32_t psm, uint32_t color_mask)
 void GSInterface::flush_render_pass(FlushReason reason)
 {
 	ParallelGS::RenderPass rp = {};
+	state_tracker.render_pass_seq++; // [legendia] texture buffer model
 
 	if (render_pass.primitive_count)
 	{
@@ -588,6 +589,9 @@ void GSInterface::handle_clut_upload(uint32_t ctx_index)
 
 	if (!load_clut)
 		return;
+
+	// [legendia] A palette load goes through the texture buffer and replaces the page it holds.
+	state_tracker.texbuf.page = UINT32_MAX;
 
 	// If there's a partial transfer in-flight, flush it.
 	// The write should technically happen as soon as we write HWREG.
@@ -1249,6 +1253,40 @@ void GSInterface::mark_texture_state_dirty_with_flush()
 {
 	mark_texture_state_dirty();
 	state_tracker.texflush_counter++;
+	state_tracker.texbuf.page = UINT32_MAX; // [legendia] cached textures were invalidated: do not rely on the buffer
+}
+
+bool GSInterface::texture_buffer_holds_texture() const
+{
+	// [legendia] True when every texel of the current texture comes from the page the GS texture buffer holds, so the
+	// GS samples that page as it was loaded and does not see frame buffer writes to it since then.
+	const auto &buf = state_tracker.texbuf;
+	if (buf.page == UINT32_MAX || buf.texflush_seq != state_tracker.texflush_seq ||
+	    buf.render_pass_seq != state_tracker.render_pass_seq || state_tracker.tex.rect.levels != 1)
+		return false;
+	const PageRect &rect = state_tracker.tex.page_rects[0];
+	return rect.page_width == 1 && rect.page_height == 1 &&
+	       (rect.base_page & (vram_size / PGS_PAGE_ALIGNMENT_BYTES - 1)) == buf.page;
+}
+
+void GSInterface::texture_buffer_note_read()
+{
+	// [legendia] The texture buffer now holds the current texture's page if it is a single page. A texture spread
+	// over several pages streams them through the buffer; nothing is assumed about it then.
+	auto &buf = state_tracker.texbuf;
+	const PageRect &rect = state_tracker.tex.page_rects[0];
+	if (state_tracker.tex.rect.levels == 1 && rect.page_width == 1 && rect.page_height == 1)
+	{
+		const uint32_t page = rect.base_page & (vram_size / PGS_PAGE_ALIGNMENT_BYTES - 1);
+		if (buf.page != page || buf.texflush_seq != state_tracker.texflush_seq)
+		{
+			buf.page = page;
+			buf.texflush_seq = state_tracker.texflush_seq;
+			buf.render_pass_seq = state_tracker.render_pass_seq;
+		}
+	}
+	else
+		buf.page = UINT32_MAX;
 }
 
 uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, const ivec4 &uv_bb, const ivec4 &bb)
@@ -1272,6 +1310,9 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, 
 		// Lock the current CLUT upload as sensitive.
 		if (is_palette_format(render_pass.feedback_psm))
 			renderer.mark_clut_read(render_pass.clut_instance);
+
+		// [legendia] Sampled from the frame buffer itself; make no texture buffer assumption afterwards.
+		state_tracker.texbuf.page = UINT32_MAX;
 
 		// Special index indicating on-tile feedback.
 		// We could add a different sentinel for depth feedback.
@@ -1661,6 +1702,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, 
 		state_tracker.last_texture_index_valid_at_texflush = state_tracker.texflush_counter;
 		if (cached_index && cached_index->valid)
 			cached_index->valid_at_texflush = state_tracker.texflush_counter;
+		texture_buffer_note_read();
 		return state_tracker.last_texture_index;
 	}
 
@@ -1674,9 +1716,13 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, 
 	{
 		// If we're not caching in the page tracker, we have to at least do hazard tracking on the first read from VRAM.
 		// Any subsequent read from this texture will ignore hazard tracking.
+		// [legendia] Except when the page is still in the GS texture buffer (no TEXFLUSH since it was loaded in this
+		// render pass): then the GS samples it as loaded, and this texture's upload must not see the frame buffer
+		// writes made since. E.g. Tales of Legendia changes only CLAMP between two halves of an in-place PSMT8
+		// conversion of a page; flushing here made the second half read the first half's output (8-row stripes).
 		if (render_pass.is_potential_feedback)
 			texture_page_rects_read_safe_region();
-		else if (!long_term_cache_texture || skip_hazard_checks)
+		else if ((!long_term_cache_texture || skip_hazard_checks) && !texture_buffer_holds_texture())
 			texture_page_rects_read_full();
 
 		if (!debug_mode.disable_sampler_feedback && long_term_cache_texture)
@@ -1806,6 +1852,7 @@ uint32_t GSInterface::drawing_kick_update_texture(FBFeedbackMode feedback_mode, 
 
 	state_tracker.last_texture_descriptor = desc;
 	state_tracker.last_texture_index = texture_index;
+	texture_buffer_note_read(); // [legendia]
 	state_tracker.last_texture_index_valid_at_texflush = state_tracker.texflush_counter;
 	state_tracker.texflush_counter_pending = false;
 	return texture_index;
@@ -1935,6 +1982,20 @@ void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const 
 	// FBMASK is in a similar situation where we might not be considered OPAQUE, but if all primitives
 	// in a pass use the same FBMASK, we can be considered opaque. Need to defer this decision until triangle setup time.
 
+	// [legendia] Not with super-sampling: the channels FBMASK keeps still hold per-sample data. An OPAQUE tile is
+	// demoted to single-sampled, which writes only the single-sampled pixel and drops the super-sample reference,
+	// so the kept channels lose their samples too. Tales of Legendia's battle depth of field clears alpha over the
+	// whole frame with FBMSK 0x00FFFFFF (a pass of nothing but alpha writes, so equal to the pass mask) and the 3D
+	// image fell back to native resolution.
+	if (sampling_rate_x_log2 || sampling_rate_y_log2)
+	{
+		const uint32_t fb_psm = ctx.frame.desc.PSM;
+		const bool fb_16bit = fb_psm == PSMCT16 || fb_psm == PSMCT16S || fb_psm == PSMZ16 || fb_psm == PSMZ16S;
+		const uint32_t stored_bits = fb_16bit ? 0x80f8f8f8u : psm_word_write_mask(fb_psm);
+		if ((ctx.frame.desc.FBMSK & stored_bits) != 0)
+			color_write_needs_previous_pixels = true;
+	}
+
 	// If we're in a feedback situation,
 	// we cannot be opaque since sampling a texture essentially becomes blending.
 	if ((render_pass.is_color_feedback || render_pass.is_depth_feedback) && feedback_mode == FBFeedbackMode::Pixel)
@@ -1961,7 +2022,7 @@ void GSInterface::drawing_kick_update_state(FBFeedbackMode feedback_mode, const 
 
 		// Heuristic to catch known games that hit this.
 		// If game is rendering a tall scanmsk-ed primitive, assume this is needed.
-		if (bb.y + 400 < bb.w)
+		if (bb.y + 400 < bb.w && !hacks.ignore_complex_scanmsk)
 		{
 			// Somewhat of a hack to avoid having to turn off force_progressive manually.
 			// Scanmask punches a hole in the progressive assumption.
@@ -3800,6 +3861,8 @@ void GSInterface::a_d_TEXFLUSH(uint64_t)
 	// If it's a new texture we have yet to cache, we will speculate that this is most likely
 	// a TEXFLUSH that attempts to invalidate the new texture, and we should not increase the counter.
 	state_tracker.texflush_counter_pending = true;
+	// [legendia] A real TEXFLUSH always empties the GS texture buffer.
+	state_tracker.texflush_seq++;
 }
 
 void GSInterface::a_d_SCISSOR_1(uint64_t payload)

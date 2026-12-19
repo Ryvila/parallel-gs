@@ -785,6 +785,7 @@ GSRenderer::GSRenderer(PageTracker &tracker_)
 
 bool GSRenderer::init(Vulkan::Device *device_, const GSOptions &options)
 {
+	manual_frame_contexts = options.manual_frame_contexts;
 	drain_compilation_tasks();
 
 	Vulkan::ResourceLayout layout;
@@ -1212,7 +1213,7 @@ void GSRenderer::flush_submit(uint64_t value)
 
 	// If we have a timeline trace, we'd like it to be somewhat readable.
 	// Only do garbage collection at frame boundaries.
-	if (!device->get_system_handles().timeline_trace_file)
+	if (!device->get_system_handles().timeline_trace_file && !manual_frame_contexts)
 		device->next_frame_context();
 
 	log_timestamps();
@@ -4151,8 +4152,10 @@ void GSRenderer::sample_crtc_circuit(Vulkan::CommandBuffer &cmd, const Vulkan::I
 	auto valid_extent = rect.valid_extent;
 	if (super_samples > 1)
 	{
-		valid_extent.width *= 2;
-		valid_extent.height *= 2;
+		// [legendia] 32 = 16 ordered samples scanned out at 4x.
+		const uint32_t scale = super_samples == 32 ? 4u : 2u;
+		valid_extent.width *= scale;
+		valid_extent.height *= scale;
 	}
 	cmd.set_scissor({{ 0, 0 }, valid_extent });
 
@@ -4318,6 +4321,15 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 	uint32_t super_samples = 1;
 	if (high_resolution_scanout)
 		super_samples = 1 << (sampling_rate_x_log2 + sampling_rate_y_log2);
+
+	// [legendia] Scale of the high-resolution scanout: 2x, or 4x from 16 ordered samples (sample_circuit's
+	// SUPER_SAMPLES == 32 path picks one sample per output pixel).
+	uint32_t hires_log2 = high_resolution_scanout ? 1u : 0u;
+	if (high_resolution_scanout && info.high_resolution_scanout_x4 && sampling_rate_x_log2 == 2 && sampling_rate_y_log2 == 2)
+	{
+		hires_log2 = 2u;
+		super_samples = 32;
+	}
 
 	if (promoted1 && promoted1->get_create_info().layers < super_samples)
 		promoted1 = nullptr;
@@ -4645,8 +4657,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		{
 			if (high_resolution_scanout)
 			{
-				image_info.width *= 2;
-				image_info.height *= 2;
+				image_info.width <<= hires_log2;
+				image_info.height <<= hires_log2;
 			}
 			circuit1 = device->create_image(image_info);
 			sample_crtc_circuit(cmd, *circuit1, priv.dispfb1, rect, super_samples, promoted1);
@@ -4703,8 +4715,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		{
 			if (high_resolution_scanout)
 			{
-				image_info.width *= 2;
-				image_info.height *= 2;
+				image_info.width <<= hires_log2;
+				image_info.height <<= hires_log2;
 			}
 			circuit2 = device->create_image(image_info);
 			sample_crtc_circuit(cmd, *circuit2, priv.dispfb2, rect, super_samples, promoted2);
@@ -4765,8 +4777,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 		// Need to do all the CRTC offset math in single sampled domain to avoid lots of confusing cases later.
 		if (high_resolution_scanout)
 		{
-			horiz_resolution0 >>= 1;
-			horiz_resolution1 >>= 1;
+			horiz_resolution0 >>= hires_log2;
+			horiz_resolution1 >>= hires_log2;
 		}
 
 		uint32_t magh1 = priv.display1.MAGH + 1;
@@ -4813,8 +4825,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 		if (high_resolution_scanout)
 		{
-			effective_mode_width *= 2;
-			effective_mode_height *= 2;
+			effective_mode_width <<= hires_log2;
+			effective_mode_height <<= hires_log2;
 		}
 
 		bool is_raw_circuit1 =
@@ -4837,8 +4849,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 			                  VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
 			                  info.dst_stage, info.dst_access);
 
-			result.internal_width = result.image->get_width() >> int(high_resolution_scanout);
-			result.internal_height = result.image->get_height() >> int(high_resolution_scanout);
+			result.internal_width = result.image->get_width() >> hires_log2;
+			result.internal_height = result.image->get_height() >> hires_log2;
 			result.double_strike = double_strike;
 
 			flush_submit(0);
@@ -4848,8 +4860,8 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 	result.internal_width = mode_width;
 	result.internal_height = mode_height;
-	image_info.width = mode_width << int(high_resolution_scanout);
-	image_info.height = mode_height << int(high_resolution_scanout);
+	image_info.width = mode_width << hires_log2;
+	image_info.height = mode_height << hires_log2;
 
 	if (field_aware_rendering)
 	{
@@ -4920,10 +4932,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 			if (high_resolution_scanout)
 			{
-				vp.x *= 2.0f;
-				vp.y *= 2.0f;
-				vp.width *= 2.0f;
-				vp.height *= 2.0f;
+				vp.x *= float(1u << hires_log2);
+				vp.y *= float(1u << hires_log2);
+				vp.width *= float(1u << hires_log2);
+				vp.height *= float(1u << hires_log2);
 
 				if (field_aware_rendering && !info.phase)
 					vp.y -= 1.0f;
@@ -4953,10 +4965,10 @@ ScanoutResult GSRenderer::vsync(const PrivRegisterState &priv, const VSyncInfo &
 
 			if (high_resolution_scanout)
 			{
-				vp.x *= 2.0f;
-				vp.y *= 2.0f;
-				vp.width *= 2.0f;
-				vp.height *= 2.0f;
+				vp.x *= float(1u << hires_log2);
+				vp.y *= float(1u << hires_log2);
+				vp.width *= float(1u << hires_log2);
+				vp.height *= float(1u << hires_log2);
 
 				if (field_aware_rendering && !info.phase)
 					vp.y -= 1.0f;
